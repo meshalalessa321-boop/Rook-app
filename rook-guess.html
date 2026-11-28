@@ -1,0 +1,63 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#101316"><title>Rook's Guesses</title><style>
+:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#101316;color:#ece8df;font:16px/1.5 system-ui,-apple-system,sans-serif}main{max-width:640px;margin:auto;padding:22px 16px calc(30px + env(safe-area-inset-bottom))}h1{font:32px Georgia,serif;font-weight:400;margin:0 0 6px}h2{font-size:14px;color:#8dd9e6;margin:22px 0 8px}p,.muted{color:#9ba6af;font-size:14px}textarea{width:100%;min-height:110px;background:#171b20;color:#ece8df;border:1px solid #343d45;border-radius:10px;padding:12px;font:16px/1.5 system-ui}button{border:1px solid #46565d;background:#20282d;color:#ece8df;border-radius:9px;padding:11px 14px;font:15px system-ui}button:disabled{opacity:.4}#go{width:100%;margin-top:10px;background:#8dd9e6;color:#102126;font-weight:600}.examples{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.row{margin:9px 0}.label{display:flex;justify-content:space-between;gap:10px}.word{white-space:pre-wrap;overflow-wrap:anywhere}.bar{height:7px;background:#242b31;border-radius:4px;overflow:hidden}.bar i{display:block;height:100%;background:#8dd9e6}.box{background:#171b20;border:1px solid #2a323a;border-radius:10px;padding:12px;white-space:pre-wrap;overflow-wrap:anywhere}.box b{color:#8dd9e6;font-weight:400}a{color:#8dd9e6}</style></head><body><main>
+<h1>Rook's guesses</h1>
+<p>Type the <strong>start</strong> of a sentence, in English. Rook shows what he thinks comes next. This page only runs his published model. It does not train or change him.</p>
+<p id="status" role="status">Loading Rook. The first load is large (about 72 MB), so use Wi-Fi.</p>
+<textarea id="text" placeholder="Once upon a time, there was a little girl named" autocapitalize="sentences"></textarea>
+<div class="examples"><button type="button" data-t="Once upon a time, there was a little girl named">Story</button><button type="button" data-t="Sara had a blue bag and a red bag. She put her phone in the red bag. Her phone was in the">Phone in red</button><button type="button" data-t="Sara had a blue bag and a red bag. She put her phone in the blue bag. Her phone was in the">Phone in blue</button></div>
+<button id="go" type="button" disabled>Show his guesses</button>
+<section id="out" hidden><h2>His top guesses for the next piece</h2><div id="guesses"></div>
+<p>A piece can be a word, part of a word or punctuation. The percentage shows how strongly he favors it, not whether it is true.</p>
+<h2>How he continues it</h2><div class="box" id="cont"></div>
+<p>Here he takes his top guess each time, so the same text with the same model should give the same result. His chat page adds some randomness.</p></section>
+<p><a href="./rook-talk.html">Chat with Rook</a></p>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.min.js"></script><script src="./rook-tokenizer.js"></script><script>
+(()=>{
+const BASE="https://raw.githubusercontent.com/meshalalessa321-boop/Rook-app/rook-model/",CTX=256,MORE=20,$=id=>document.getElementById(id);
+let session=null,tok=null,busy=false;
+const say=t=>{$("status").textContent=t};
+const getJson=async(url)=>{const r=await fetch(url,{cache:"no-store"});if(!r.ok)throw new Error("A model file is unavailable.");return r.json()};
+async function load(){try{
+if(!window.ort||!window.RookTokenizerLib)throw new Error("A script did not load. Check your connection.");
+const meta=await getJson(BASE+"brain.json");
+const spec=await getJson(BASE+"tokenizer.json?v="+encodeURIComponent(meta.tokenizer.sha256));
+if(spec.sha256!==meta.tokenizer.sha256)throw new Error("The tokenizer does not match the model.");
+tok=new RookTokenizerLib.RookTokenizer(spec);
+if(meta.config.ctx!==CTX||meta.config.vocab!==tok.vocabSize)throw new Error("The model's settings changed, so this page needs updating.");
+ort.env.wasm.wasmPaths="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/";ort.env.wasm.numThreads=1;
+session=await ort.InferenceSession.create(BASE+"rook-brain.onnx?v="+encodeURIComponent(meta.model_sha256),{executionProviders:["wasm"],graphOptimizationLevel:"all"});
+say("Ready. Training step "+Number(meta.training_step).toLocaleString("en-US")+".");$("go").disabled=false;
+}catch(e){say("Couldn't load Rook: "+(e.message||e)+" Reload to try again.");console.error(e)}}
+async function nextScores(ids){
+const arr=new BigInt64Array(CTX);arr.fill(BigInt(tok.pad));ids.forEach((v,i)=>{arr[i]=BigInt(v)});
+const res=await session.run({tokens:new ort.Tensor("int64",arr,[1,CTX])}),v=tok.vocabSize,last=ids.length-1;
+return res.logits.data.subarray(last*v,(last+1)*v)}
+function ranked(row){let max=-Infinity;for(const x of row)if(x>max)max=x;const p=Array.from(row,x=>Math.exp(x-max)),sum=p.reduce((a,b)=>a+b,0);return p.map((x,id)=>[id,100*x/sum]).sort((a,b)=>b[1]-a[1])}
+const special=id=>id===tok.pad||id===tok.bos||id===tok.eos;
+const shown=id=>id===tok.eos?"(end of text)":special(id)?"(special marker)":JSON.stringify(tok.decode([id])).slice(1,-1).trim()||"(space or new line)";
+async function run(){
+const text=$("text").value.trimEnd();if(!text||busy||!session)return;
+const ids=[tok.bos,...tok.encode(text)];
+if(ids.length+MORE>CTX){say("That text is too long for Rook. Try a shorter one.");return}
+busy=true;$("go").disabled=true;say("Rook is guessing…");$("out").hidden=false;$("guesses").textContent="";$("cont").textContent="";
+try{
+const seq=ids.slice(),added=[];
+for(let step=0;step<MORE;step++){
+const list=ranked(await nextScores(seq));
+if(step===0)for(const [id,pc] of list.slice(0,5)){
+const row=document.createElement("div");row.className="row";const label=document.createElement("div");label.className="label";
+const w=document.createElement("span");w.className="word";w.textContent=shown(id);const n=document.createElement("span");n.textContent=pc.toFixed(1)+"%";label.append(w,n);
+const bar=document.createElement("div");bar.className="bar";const fill=document.createElement("i");fill.style.width=pc+"%";bar.append(fill);row.append(label,bar);$("guesses").append(row)}
+const best=list[0][0];if(special(best))break;
+seq.push(best);added.push(best);
+const b=document.createElement("b");b.textContent=tok.decode(added);$("cont").replaceChildren(document.createTextNode(text),b);
+await new Promise(r=>setTimeout(r,0))}
+if(!added.length)$("cont").textContent=text+" (he chose to stop here)";
+say("Done.");
+}catch(e){say("Something went wrong: "+(e.message||e));console.error(e)}
+finally{busy=false;$("go").disabled=false}}
+$("go").addEventListener("click",run);
+document.querySelectorAll("[data-t]").forEach(b=>b.addEventListener("click",()=>{$("text").value=b.dataset.t}));
+load()})();
+</script></body></html>
