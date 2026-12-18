@@ -14,7 +14,7 @@ on:
         options: ["5", "10", "15", "20"]
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: rook-lab-screen
@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 2
       matrix:
         include:
           # Size sweep: roughly 6M, 16M, 27M, 50M, 115M and 175M parameters.
@@ -158,9 +158,7 @@ jobs:
           path: collected
           merge-multiple: false
 
-      - name: Rank candidates and publish the full comparison
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Rank completed candidates
         shell: bash
         run: |
           set -euo pipefail
@@ -172,7 +170,7 @@ jobs:
           result = {
               "experiment": "Rook Lab 18-candidate screening",
               "same_tokenizer_for_all": len(digests) == 1,
-              "comparison_note": "All candidates use the same held-out corpus and tokenizer size. Each receives the same wall-clock training budget, so larger candidates may complete fewer steps. Loss is not proof of reasoning or conversational ability; inspect samples and run behavioral tests before choosing a winner.",
+              "comparison_note": "All completed candidates use the same held-out corpus and tokenizer size. Each receives the same wall-clock training budget, so larger candidates may complete fewer steps. Loss is not proof of reasoning or conversational ability; inspect samples and run behavioral tests before choosing a winner.",
               "completed_candidates": len(rows),
               "ranking_by_heldout_test_loss": rows,
           }
@@ -183,10 +181,10 @@ jobs:
               "same_tokenizer": len(digests) == 1,
           }))
           PY
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout --orphan rook-lab-results
-          git rm -rf . >/dev/null 2>&1 || true
-          git add results.json
-          git commit -m "Publish Rook Lab candidate comparison"
-          git push --force origin HEAD:rook-lab-results
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rook-lab-comparison
+          path: results.json
+          if-no-files-found: error
+          retention-days: 30
