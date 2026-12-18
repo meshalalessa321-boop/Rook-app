@@ -216,6 +216,7 @@ def main():
     p.add_argument("--seed", type=int, default=1701)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--dropout", type=float, default=0.1, help="Dropout for training only; 0 disables it.")
+    p.add_argument("--precision", choices=("auto", "fp32", "bf16"), default="auto", help="Use BF16 mixed precision on supported CUDA GPUs; auto keeps CPU and unsupported GPUs in FP32.")
     p.add_argument("--accum", type=int, default=4, help="Micro-batches per optimizer step (effective batch = batch * accum).")
     p.add_argument("--warmup", type=int, default=200, help="Linear warmup steps, counted from global step 0 (skipped on resume).")
     p.add_argument("--min-lr-ratio", type=float, default=0.1, help="Final learning rate as a fraction of --lr.")
@@ -255,6 +256,15 @@ def main():
         train_docs, val_docs, test_docs = train_docs[:150], val_docs[:20], test_docs[:20]
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.set_num_threads(max(1, min(8, torch.get_num_threads())))
+    if device == "cuda":
+        # Faster matrix multiplication on supported NVIDIA GPUs; ignored by CPU.
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    bf16_supported = device == "cuda" and torch.cuda.is_bf16_supported()
+    if a.precision == "bf16" and not bf16_supported:
+        raise SystemExit("--precision bf16 requires a CUDA GPU with BF16 support.")
+    use_bf16 = bf16_supported and a.precision != "fp32"
+    precision_used = "bf16" if use_bf16 else "fp32"
     d, layers, heads, ctx, batch_size, steps = a.d, a.layers, a.heads, a.ctx, a.batch, a.steps
     if a.smoke:
         d, layers, heads, ctx, batch_size, steps = 192, 4, 6, 64, 2, 2
@@ -298,7 +308,16 @@ def main():
         (out / "tokenizer.json").write_text(json.dumps(tokenizer.to_json(), separators=(",", ":")), encoding="utf-8")
 
     model = Rook(d, layers, heads, ctx, dropout=a.dropout, vocab=vocab).to(device)  # fresh random initialization unless a compatible resume exists
-    optimizer = torch.optim.AdamW(model.parameters(), lr=a.lr, betas=(0.9, 0.95), weight_decay=0.1)
+    optimizer_name = "AdamW"
+    optimizer_kwargs = {"lr": a.lr, "betas": (0.9, 0.95), "weight_decay": 0.1}
+    if device == "cuda":
+        try:
+            optimizer = torch.optim.AdamW(model.parameters(), fused=True, **optimizer_kwargs)
+            optimizer_name = "AdamW-fused"
+        except (TypeError, RuntimeError):
+            optimizer = torch.optim.AdamW(model.parameters(), **optimizer_kwargs)
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), **optimizer_kwargs)
     config = {"d":d,"layers":layers,"heads":heads,"ctx":ctx,"vocab":vocab,"position_scheme":"prefix-right-pad-v2"}
     if tokenizer.n:
         config["tokenizer_sha256"] = tokenizer.digest()
@@ -339,11 +358,13 @@ def main():
               "corpus_fingerprint": corpus_fingerprint,
               "training": {"lr": a.lr, "dropout": a.dropout, "batch": batch_size, "accum": a.accum,
                            "warmup": a.warmup, "min_lr_ratio": a.min_lr_ratio},
-              "parameters": sum(q.numel() for q in model.parameters()), "corpus": manifest}
+              "parameters": sum(q.numel() for q in model.parameters()), "corpus": manifest,
+              "runtime": {"device": device, "precision": precision_used, "optimizer": optimizer_name}}
     (out / "dataset_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     total_steps = a.total_steps if a.total_steps > 0 else start_step + steps
     accum = 1 if a.smoke else max(1, a.accum)
     last_step, stopped_by = start_step, "step limit"
+    training_tokens = 0
     for step in range(start_step + 1, start_step + steps + 1):
         model.train()
         budget = a.max_minutes * 60.0
@@ -358,8 +379,10 @@ def main():
             batch = random.choices(train, k=batch_size)
             x = torch.tensor([r[0] for r in batch], dtype=torch.long, device=device)
             y = torch.tensor([r[1] for r in batch], dtype=torch.long, device=device)
-            logits = model(x)
-            micro = F.cross_entropy(logits.reshape(-1, vocab), y.reshape(-1), ignore_index=pad)
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                logits = model(x)
+                micro = F.cross_entropy(logits.float().reshape(-1, vocab), y.reshape(-1), ignore_index=pad)
+            training_tokens += int((y != pad).sum().item())
             if not torch.isfinite(micro):
                 raise RuntimeError("Non-finite training loss.")
             (micro / accum).backward()
@@ -371,8 +394,12 @@ def main():
         time_up = budget > 0 and (time.time() - start) >= budget
         if step == start_step + 1 or step % 100 == 0 or step == start_step + steps or time_up:
             val = evaluate(model, valid, device, pad=pad)
+            elapsed = max(1e-9, time.time() - start)
             print(json.dumps({"step":step,"train_loss":float(loss.item()),"validation":val,
-                              "elapsed_seconds":round(time.time()-start,1)}), flush=True)
+                              "elapsed_seconds":round(elapsed,1),
+                              "steps_per_second":round((step-start_step)/elapsed,3),
+                              "training_tokens_per_second":round(training_tokens/elapsed,1),
+                              "device":device,"precision":precision_used,"optimizer":optimizer_name}), flush=True)
             if val["loss"] < best:
                 best = val["loss"]
                 torch.save({"model":model.state_dict(),"config":report["config"],"step":step,
@@ -388,9 +415,14 @@ def main():
             break
     ck = torch.load(best_path, map_location=device, weights_only=False)
     model.load_state_dict(ck["model"])
+    training_elapsed = max(1e-9, time.time() - start)
     report.update({"best_step":ck["step"],"best_validation":evaluate(model,valid,device,pad=pad),
                    "heldout_test":evaluate(model,test,device,pad=pad),
                    "elapsed_seconds":round(time.time()-start,1),
+                   "training_elapsed_seconds":round(training_elapsed,1),
+                   "training_tokens":training_tokens,
+                   "training_tokens_per_second":round(training_tokens/training_elapsed,1),
+                   "steps_per_second":round((last_step-start_step)/training_elapsed,3),
                    "run_name":a.run_name, "steps_this_run":last_step-start_step, "stopped_by":stopped_by,
                    "note":"Loss is a language-modeling metric, not proof of semantic understanding."})
     (out / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
