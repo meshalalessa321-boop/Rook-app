@@ -1,0 +1,73 @@
+name: Rook Instruction Tuning Experiment
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Run ID of the successful Rook Brain workflow that uploaded the base checkpoint"
+        required: true
+        type: string
+      source_artifact_name:
+        description: "Exact checkpoint artifact name, for example rook-brain-checkpoint-123"
+        required: true
+        type: string
+      steps:
+        description: "Experimental fine-tuning steps"
+        required: true
+        default: "1000"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: rook-instruction-experiment
+  cancel-in-progress: false
+
+jobs:
+  experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Check out Rook
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: training/requirements.txt
+
+      - name: Download the selected Rook Brain checkpoint
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.source_artifact_name }}
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ github.token }}
+          path: source-checkpoint
+
+      - name: Install dependencies
+        run: python -m pip install -r training/requirements.txt
+
+      - name: Run isolated instruction-response experiment
+        run: |
+          set -euo pipefail
+          test -s source-checkpoint/best.pt
+          python training/finetune_rook_instruction.py \
+            --base-checkpoint source-checkpoint/best.pt \
+            --out-dir "$RUNNER_TEMP/rook-instruction" \
+            --steps "${{ inputs.steps }}" \
+            --batch 4 --accum 2 --lr 1e-5
+
+      - name: Upload candidate and report for review (never publish)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rook-instruction-candidate-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/rook-instruction/instruction-candidate.pt
+            ${{ runner.temp }}/rook-instruction/instruction-report.json
+          if-no-files-found: warn
+          retention-days: 30
