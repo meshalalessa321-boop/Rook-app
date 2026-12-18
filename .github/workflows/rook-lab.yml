@@ -72,8 +72,8 @@ jobs:
             args: "--d 384 --layers 8 --heads 6 --ctx 256 --batch 2 --accum 4 --lr 3e-4 --source-weight li2017dailydialog/daily_dialog=6"
           - name: data-dialogue-max
             args: "--d 384 --layers 8 --heads 6 --ctx 256 --batch 2 --accum 4 --lr 3e-4 --source-weight li2017dailydialog/daily_dialog=8"
-          - name: data-baseline-independent-seed
-            args: "--d 384 --layers 8 --heads 6 --ctx 256 --batch 2 --accum 4 --lr 3e-4 --seed 2027"
+          - name: learn-very-low-rate
+            args: "--d 384 --layers 8 --heads 6 --ctx 256 --batch 2 --accum 4 --lr 7.5e-5"
 
     steps:
       - uses: actions/checkout@v4
