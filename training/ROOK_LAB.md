@@ -12,13 +12,12 @@ The candidates explore:
 - Shorter and longer context windows.
 - Deeper versus wider model shapes.
 - More emphasis on everyday dialogue in the training mixture.
-- A separate random seed as a control.
 
 ## How the comparison works
 
 All candidates use the same prepared corpus and 4,096-token tokenizer. Each gets the same wall-clock training budget, selected when manually starting the workflow. This tests which model makes the best use of the same amount of computer time. Larger models may complete fewer training steps.
 
-The workflow saves each candidate's parameter count, settings, training steps, validation loss, held-out test loss, training mixture, and generated samples. It publishes the combined report on the separate `rook-lab-results` branch.
+The workflow saves each candidate's parameter count, settings, training steps, validation loss, held-out test loss, training mixture, and generated samples. It saves the combined comparison as a downloadable GitHub Actions artifact named `rook-lab-comparison`; it does not rewrite or force-push a results branch.
 
 ## Important limits
 
@@ -30,4 +29,4 @@ The workflow saves each candidate's parameter count, settings, training steps, v
 
 ## Start a tournament
 
-Open the repository's Actions tab, select **Rook Lab — 18 independent candidates**, choose a training budget, and run the workflow manually. Results appear on the `rook-lab-results` branch.
+Open the repository's Actions tab, select **Rook Lab — 18 independent candidates**, choose a training budget, and run the workflow manually. Results appear as the `rook-lab-comparison` artifact on that run.
