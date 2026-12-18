@@ -419,7 +419,7 @@ def main():
     report.update({"best_step":ck["step"],"best_validation":evaluate(model,valid,device,pad=pad),
                    "heldout_test":evaluate(model,test,device,pad=pad),
                    "elapsed_seconds":round(time.time()-start,1),
-                   "training_elapsed_seconds":round(training_elapsed,1),
+                   "training_elapsed_seconds":round(training_elapsed,3),
                    "training_tokens":training_tokens,
                    "training_tokens_per_second":round(training_tokens/training_elapsed,1),
                    "steps_per_second":round((last_step-start_step)/training_elapsed,3),
