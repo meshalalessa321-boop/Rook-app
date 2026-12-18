@@ -71,7 +71,7 @@ For local testing:
 
 Run tests:
 
-    python -m unittest training/test_rook_instruction.py -v
+    python -m unittest discover -s training -p 'test_rook_instruction.py' -v
 
 ## Acceptance criteria
 
