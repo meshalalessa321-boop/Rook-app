@@ -201,6 +201,15 @@ class RookBrainTests(unittest.TestCase):
             resumed = torch.load(out / "resume.pt", map_location="cpu", weights_only=False)
             self.assertEqual(resumed["step"], 4)
             self.assertEqual(resumed["tokenizer"]["sha256"], digest)
+            report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            self.assertIn(report["runtime"]["device"], ("cpu", "cuda"))
+            self.assertIn(report["runtime"]["precision"], ("fp32", "bf16"))
+            self.assertGreater(report["training_tokens"], 0)
+            self.assertGreater(report["training_tokens_per_second"], 0)
+            self.assertGreater(report["steps_per_second"], 0)
+            self.assertGreater(report["training_elapsed_seconds"], 0)
+            if report["runtime"]["device"] == "cpu":
+                self.assertEqual(report["runtime"]["precision"], "fp32")
             # Export to ONNX and check the browser files, when the export libraries are installed.
             try:
                 import onnx, onnxruntime  # noqa: F401
