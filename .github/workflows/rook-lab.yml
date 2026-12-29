@@ -1,0 +1,190 @@
+name: Rook Lab — 18 independent candidates
+
+# Each candidate starts from random weights. All use the same documented corpus,
+# tokenizer size, and wall-clock budget. Only the listed variable changes.
+# This is a screening round; promising candidates should receive longer runs later.
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Training minutes per candidate (setup and data preparation take extra)"
+        required: true
+        default: "10"
+        type: choice
+        options: ["5", "10", "15", "20"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rook-lab-screen
+  cancel-in-progress: false
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          # Size sweep: roughly 6M, 16M, 27M, 50M, 115M and 175M parameters.
+          - name: size-06m-small
+            args: "--d 256 --layers 6 --heads 4 --ctx 256 --batch 4 --accum 4 --lr 3e-4"
+          - name: size-16m-baseline
+            args: "--d 384 --layers 8 --heads 6 --ctx 256 --batch 2 --accum 4 --lr 3e-4"
+          - name: size-27m-medium
+            args: "--d 512 --layers 8 --heads 8 --ctx 256 --batch 2 --accum 4 --lr 3e-4"
+          - name: size-50m-large
+            args: "--d 640 --layers 10 --heads 10 --ctx 256 --batch 1 --accum 8 --lr 3e-4"
+          - name: size-115m-xlarge
+            args: "--d 896 --layers 12 --heads 14 --ctx 256 --batch 1 --accum 8 --lr 2e-4"
+          - name: size-175m-massive
+            args: "--d 1024 --layers 14 --heads 16 --ctx 256 --batch 1 --accum 8 --lr 1.5e-4"
+
+          # Same baseline size, different learning behavior.
+          - name: learn-low-rate
+            args: "--d 384 --layers 8 --heads 6 --ctx 256 --batch 2 --accum 4 --lr 1.5e-4"
+          - name: learn-high-rate
+            args: "--d 384 --layers 8 --heads 6 --ctx 256 --batch 2 --accum 4 --lr 6e-4"
+          - name: learn-no-dropout
+            args: "--d 384 --layers 8 --heads 6 --ctx 256 --batch 2 --accum 4 --lr 3e-4 --dropout 0"
+          - name: learn-more-dropout
+            args: "--d 384 --layers 8 --heads 6 --ctx 256 --batch 2 --accum 4 --lr 3e-4 --dropout 0.2"
+          - name: learn-longer-warmup
+            args: "--d 384 --layers 8 --heads 6 --ctx 256 --batch 2 --accum 4 --lr 3e-4 --warmup 500"
+
+          # Different amounts of context.
+          - name: context-128
+            args: "--d 384 --layers 8 --heads 6 --ctx 128 --batch 2 --accum 4 --lr 3e-4"
+          - name: context-512
+            args: "--d 384 --layers 8 --heads 6 --ctx 512 --batch 1 --accum 8 --lr 3e-4"
+
+          # Different depth/width balance at approximately similar capacity.
+          - name: shape-deeper
+            args: "--d 320 --layers 12 --heads 5 --ctx 256 --batch 2 --accum 4 --lr 3e-4"
+          - name: shape-wider-shallower
+            args: "--d 448 --layers 6 --heads 7 --ctx 256 --batch 2 --accum 4 --lr 3e-4"
+
+          # Different training data balance; still full-sequence next-token training.
+          - name: data-more-dialogue
+            args: "--d 384 --layers 8 --heads 6 --ctx 256 --batch 2 --accum 4 --lr 3e-4 --source-weight li2017dailydialog/daily_dialog=6"
+          - name: data-dialogue-max
+            args: "--d 384 --layers 8 --heads 6 --ctx 256 --batch 2 --accum 4 --lr 3e-4 --source-weight li2017dailydialog/daily_dialog=8"
+          - name: learn-very-low-rate
+            args: "--d 384 --layers 8 --heads 6 --ctx 256 --batch 2 --accum 4 --lr 7.5e-5"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: training/requirements.txt
+
+      - name: Install training dependencies
+        run: python -m pip install -r training/requirements.txt onnx onnxruntime numpy
+
+      - name: Prepare the same documented corpus
+        run: |
+          python training/prepare_wikitext.py
+          python training/prepare_tinystories.py --max-stories 200000
+          python training/prepare_dialogue.py
+
+      - name: Check training code and corpus
+        run: |
+          python -m unittest discover -s training -v
+          python training/rook_brain.py --audit-only
+
+      - name: Train this candidate from random initialization
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/rook-candidate"
+          python training/rook_brain.py --fresh --out-dir "$OUT" --steps 1000000 \
+            --max-minutes "${{ inputs.minutes }}" --vocab-size 4096 \
+            --run-name "${{ matrix.name }}" ${{ matrix.args }}
+
+      - name: Generate samples and candidate report
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/rook-candidate"
+          mkdir -p result
+          python training/sample_checkpoint.py "$OUT/best.pt" --out result/samples.json
+          python - <<'PY'
+          import json, os
+          out = os.path.join(os.environ["RUNNER_TEMP"], "rook-candidate")
+          report = json.load(open(os.path.join(out, "report.json"), encoding="utf-8"))
+          summary = {
+              "name": report["run_name"],
+              "parameters": report["parameters"],
+              "config": report["config"],
+              "training": report["training"],
+              "steps_this_run": report["steps_this_run"],
+              "stopped_by": report["stopped_by"],
+              "elapsed_seconds": report["elapsed_seconds"],
+              "best_step": report["best_step"],
+              "validation_loss": report["best_validation"]["loss"],
+              "heldout_test_loss": report["heldout_test"]["loss"],
+              "tokenizer_sha256": report["tokenizer"]["sha256"],
+              "training_mixture": report.get("training_mixture"),
+              "samples": json.load(open("result/samples.json", encoding="utf-8")),
+          }
+          json.dump(summary, open("result/summary.json", "w", encoding="utf-8"), indent=2)
+          print(json.dumps({k: summary[k] for k in ("name", "parameters", "steps_this_run", "validation_loss", "heldout_test_loss")}))
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rook-lab-${{ matrix.name }}
+          path: result/summary.json
+          if-no-files-found: error
+          retention-days: 30
+
+  compare:
+    needs: train
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download every completed candidate
+        uses: actions/download-artifact@v4
+        with:
+          pattern: rook-lab-*
+          path: collected
+          merge-multiple: false
+
+      - name: Rank completed candidates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import glob, json
+          rows = [json.load(open(p, encoding="utf-8")) for p in sorted(glob.glob("collected/*/summary.json"))]
+          rows.sort(key=lambda r: r["heldout_test_loss"])
+          digests = {r["tokenizer_sha256"] for r in rows}
+          result = {
+              "experiment": "Rook Lab 18-candidate screening",
+              "same_tokenizer_for_all": len(digests) == 1,
+              "comparison_note": "All completed candidates use the same held-out corpus and tokenizer size. Each receives the same wall-clock training budget, so larger candidates may complete fewer steps. Loss is not proof of reasoning or conversational ability; inspect samples and run behavioral tests before choosing a winner.",
+              "completed_candidates": len(rows),
+              "ranking_by_heldout_test_loss": rows,
+          }
+          json.dump(result, open("results.json", "w", encoding="utf-8"), indent=2)
+          print(json.dumps({
+              "completed": len(rows),
+              "ranking": [[r["name"], r["parameters"], round(r["heldout_test_loss"], 4)] for r in rows],
+              "same_tokenizer": len(digests) == 1,
+          }))
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rook-lab-comparison
+          path: results.json
+          if-no-files-found: error
+          retention-days: 30
